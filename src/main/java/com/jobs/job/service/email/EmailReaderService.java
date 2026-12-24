@@ -2,16 +2,18 @@ package com.jobs.job.service.email;
 
 import com.jobs.job.entity.EmailCheckpoint;
 import com.jobs.job.repository.EmailCheckpointRepository;
-import com.sun.mail.imap.IMAPFolder;
 import jakarta.mail.*;
-import jakarta.mail.search.FromStringTerm;
+import jakarta.mail.internet.InternetAddress;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.jsoup.Jsoup;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 
 @Slf4j
@@ -20,6 +22,8 @@ import java.util.Properties;
 public class EmailReaderService {
 
     private final EmailCheckpointRepository checkpointRepository;
+
+    private static final String MAILBOX = "LINKEDIN";
 
     @Value("${imap.host}")
     private String host;
@@ -30,134 +34,360 @@ public class EmailReaderService {
     @Value("${imap.password}")
     private String password;
 
+    @Value("${imap.sender:myselfsahani22@gmail.com}")
+    private String sender;
+
+    @Value("${imap.subject-filter:LinkedIn Job Alert}")
+    private String subjectFilter;
+
     public List<String> readLinkedInJobEmails() {
 
-        log.debug("Polling inbox for LinkedIn emails");
+        log.info("Polling inbox for LinkedIn emails");
 
         List<String> emailBodies = new ArrayList<>();
+        Properties properties = buildProperties();
+        Session session = Session.getInstance(properties);
 
-        IMAPFolder inbox = null;
-        Store store = null;
+        try (Store store = session.getStore("imaps")) {
 
-        try {
-            Properties props = new Properties();
-            props.put("mail.store.protocol", "imaps");
+            log.debug("Connecting to IMAP server");
 
-            props.put("mail.imaps.connectiontimeout", "15000");
-            props.put("mail.imaps.timeout", "15000");
-            props.put("mail.imaps.writetimeout", "15000");
-
-            props.put("mail.imaps.keepalive", "true");
-            props.put("mail.imaps.ssl.enable", "true");
-            props.put("mail.imaps.auth", "true");
-
-            Session session = Session.getInstance(props);
-            store = session.getStore("imaps");
             store.connect(host, username, password);
 
-            inbox = (IMAPFolder) store.getFolder("INBOX");
-            inbox.open(Folder.READ_ONLY);
+            log.info("IMAP connection successful");
 
-            // BASELINE LOGIC
-            var optionalCheckpoint = checkpointRepository.findById("LINKEDIN");
+            try (Folder inbox = store.getFolder("INBOX")) {
 
-            if (optionalCheckpoint.isEmpty()) {
+                inbox.open(Folder.READ_ONLY);
+                UIDFolder uidFolder = (UIDFolder) inbox;
 
-                long baselineUid = inbox.getUIDNext() - 1;
+                log.info("Inbox opened successfully");
+                int totalMessages = inbox.getMessageCount();
 
-                EmailCheckpoint checkpoint = new EmailCheckpoint();
-                checkpoint.setMailbox("LINKEDIN");
-                checkpoint.setLastProcessedUid(baselineUid);
-                checkpointRepository.save(checkpoint);
+                log.info("Total inbox messages: {}", totalMessages);
+                var optionalCheckpoint =
+                        checkpointRepository.findById(MAILBOX);
+
+                // First application run
+                if (optionalCheckpoint.isEmpty()) {
+                    long nextUid = uidFolder.getUIDNext();
+                    if (nextUid < 1) {
+                        throw new MessagingException(
+                                "Unable to determine UIDNEXT"
+                        );
+                    }
+                    long baselineUid = nextUid - 1;
+                    EmailCheckpoint checkpoint =
+                            new EmailCheckpoint();
+
+                    checkpoint.setMailbox(MAILBOX);
+                    checkpoint.setLastProcessedUid(baselineUid);
+
+                    checkpointRepository.save(checkpoint);
+
+                    log.info(
+                            "Baseline UID initialized: {}",
+                            baselineUid
+                    );
+
+                    log.info("Waiting for new job alert emails");
+                    return List.of();
+                }
+                EmailCheckpoint checkpoint =
+                        optionalCheckpoint.get();
+                long lastProcessedUid =
+                        checkpoint.getLastProcessedUid();
 
                 log.info(
-                        "Baseline UID set to {}. Old LinkedIn emails will be ignored.",
-                        baselineUid
+                        "Last processed UID: {}",
+                        lastProcessedUid
                 );
+                if (totalMessages == 0) {
 
-                return List.of();
-            }
-
-            long lastProcessedUid = optionalCheckpoint.get().getLastProcessedUid();
-
-            // LIMIT INBOX SCAN (LAST 20 MAILS ONLY)
-            int totalMessages = inbox.getMessageCount();
-            int start = Math.max(1, totalMessages - 20);
-
-            Message[] messages = inbox.getMessages(start, totalMessages);
-
-            long maxUidSeen = lastProcessedUid;//lastProcessedUid
-
-            for (Message message : messages) {
-
-                // Filter sender manually (FASTER than inbox.search)
-                Address[] froms = message.getFrom();
-                if (froms == null ||
-                        !froms[0].toString().contains("jobalerts-noreply@linkedin.com")) {
-                    continue;
+                    log.info("Inbox is empty");
+                    return List.of();
                 }
 
-                long uid = inbox.getUID(message);
+                // Fetch emails after the previous checkpoint
+                Message[] messages = uidFolder.getMessagesByUID(
+                        lastProcessedUid + 1,
+                        UIDFolder.LASTUID
+                );
+                long maxUidSeen = lastProcessedUid;
 
-                if (uid <= lastProcessedUid) {
-                    continue;
-                }
+                for (Message message : messages) {
+                    if (message == null || message.isExpunged()) {
+                        continue;
+                    }
+                    long uid = uidFolder.getUID(message);
+                    if (uid <= lastProcessedUid) {
+                        continue;
+                    }
 
-                maxUidSeen = Math.max(maxUidSeen, uid);
+                    maxUidSeen = Math.max(maxUidSeen, uid);
 
-                log.info("New LinkedIn Mail Found (UID={})", uid);
-                log.info("From   : {}", froms[0]);
-                log.info("Subject: {}", message.getSubject());
+                    // Validate sender
+                    if (!isValidSender(message)) {
 
-                String body = extractText(message);
-                if (body != null && !body.isBlank()) {
+                        log.debug(
+                                "Skipping unmatched sender UID={}",
+                                uid
+                        );
+                        continue;
+                    }
+
+                    // Validate subject to prevent email loops
+                    if (!isValidSubject(message)) {
+
+                        log.debug(
+                                "Skipping unmatched subject UID={}",
+                                uid
+                        );
+                        continue;
+                    }
+
+                    log.info("New job alert found UID={}", uid);
+
+                    log.debug(
+                            "Email subject: {}",
+                            message.getSubject()
+                    );
+
+                    // Extract email content
+                    String body;
+                    try {
+                        body = extractText(message);
+                    } catch (IOException e) {
+                        throw new IOException("Cannot read email UID=" + uid
+                                + ". Checkpoint unchanged for retry.", e);
+                    }
+                    if (body == null || body.isBlank()) {
+
+                        log.warn(
+                                "Empty email body UID={}",
+                                uid
+                        );
+                        continue;
+                    }
+
+                    log.info(
+                            "Extracted email content length: {}",
+                            body.length()
+                    );
+
                     emailBodies.add(body);
                 }
+
+                // Update checkpoint
+                if (maxUidSeen > lastProcessedUid) {
+
+                    checkpoint.setLastProcessedUid(maxUidSeen);
+
+                    checkpointRepository.save(checkpoint);
+
+                    log.info(
+                            "Checkpoint updated to UID={}",
+                            maxUidSeen
+                    );
+                }
+                if (emailBodies.isEmpty()) {
+
+                    log.info("No new job alert emails found");
+
+                } else {
+
+                    log.info(
+                            "Total job alert emails extracted: {}",
+                            emailBodies.size()
+                    );
+                }
             }
 
-            if (maxUidSeen == lastProcessedUid) {
-                log.info("No new LinkedIn emails found");
-            }
+        } catch (AuthenticationFailedException e) {
 
-            if (maxUidSeen > lastProcessedUid) {
-                EmailCheckpoint checkpoint = optionalCheckpoint.get();
-                checkpoint.setLastProcessedUid(maxUidSeen);
-                checkpointRepository.save(checkpoint);
-            }
+            log.error(
+                    "IMAP authentication failed. Check Gmail credentials.",
+                    e
+            );
+            throw new IllegalStateException(
+                    "IMAP authentication failed", e
+            );
+
+        } catch (MessagingException e) {
+
+            log.error("IMAP connection or inbox error", e);
+            throw new IllegalStateException(
+                    "Unable to read inbox", e
+            );
 
         } catch (Exception e) {
-            log.warn("IMAP timeout (expected), will retry next cycle");
+
+            log.error("Unexpected email processing error", e);
+            throw new IllegalStateException(
+                    "Email processing failed", e
+            );
 
         } finally {
-            try {
-                if (inbox != null && inbox.isOpen()) inbox.close(false);
-                if (store != null) store.close();
-            } catch (Exception ignored) {}
+
+            log.info("Finished polling inbox");
         }
-
-        log.debug("Finished polling inbox");
-
         return emailBodies;
     }
 
-    private String extractText(Part part) throws Exception {
+    // IMAP configuration
+    private Properties buildProperties() {
+        Properties props = new Properties();
 
-        if (part.isMimeType("text/plain")) {
-            return part.getContent().toString();
+        props.put("mail.store.protocol", "imaps");
+
+        props.put("mail.imaps.port", "993");
+        // Request complete MIME parts to avoid partial-fetch truncation.
+        props.put("mail.imaps.partialfetch", "false");
+
+        props.put("mail.imaps.ssl.enable", "true");
+
+        props.put(
+                "mail.imaps.ssl.checkserveridentity",
+                "true"
+        );
+
+        // Connection timeout - 15 seconds
+        props.put(
+                "mail.imaps.connectiontimeout",
+                "15000"
+        );
+
+        // Read timeout - 30 seconds
+        props.put(
+                "mail.imaps.timeout",
+                "30000"
+        );
+
+        // Write timeout - 15 seconds
+        props.put(
+                "mail.imaps.writetimeout",
+                "15000"
+        );
+        return props;
+    }
+
+    // Validate email sender
+    private boolean isValidSender(Message message)
+            throws MessagingException {
+
+        Address[] addresses = message.getFrom();
+        if (addresses == null || addresses.length == 0) {
+            return false;
         }
 
-        if (part.isMimeType("text/html")) {
-            return part.getContent().toString();
-        }
-
-        if (part.isMimeType("multipart/*")) {
-            Multipart multipart = (Multipart) part.getContent();
-            for (int i = 0; i < multipart.getCount(); i++) {
-                String result = extractText(multipart.getBodyPart(i));
-                if (result != null) return result;
+        for (Address address : addresses) {
+            if (address instanceof InternetAddress internetAddress) {
+                if (sender.equalsIgnoreCase(
+                        internetAddress.getAddress())) {
+                    return true;
+                }
             }
         }
+        return false;
+    }
 
-        return null;
+    // Validate email subject
+    private boolean isValidSubject(Message message)
+            throws MessagingException {
+        String subject = message.getSubject();
+        if (subject == null || subject.isBlank()) {
+            return false;
+        }
+        return subject.toLowerCase(Locale.ROOT)
+                .startsWith(subjectFilter.toLowerCase(Locale.ROOT));
+    }
+
+    // Extract email content
+    private String extractText(Part part) throws MessagingException, IOException {
+
+        // Ignore attachments
+        if (Part.ATTACHMENT.equalsIgnoreCase(
+                part.getDisposition())) {
+            return "";
+        }
+
+        // Plain text email
+        if (part.isMimeType("text/plain")) {
+            Object content = part.getContent();
+            return content == null
+                    ? ""
+                    : content.toString().trim();
+        }
+
+        // HTML email
+        if (part.isMimeType("text/html")) {
+            Object content = part.getContent();
+            if (content == null) {
+                return "";
+            }
+            return Jsoup.parse(content.toString())
+                    .wholeText()
+                    .trim();
+        }
+
+        // Multipart alternative email
+        if (part.isMimeType("multipart/alternative")) {
+            Multipart multipart =
+                    (Multipart) part.getContent();
+            String fallback = "";
+            IOException failure = null;
+
+            for (int i = 0; i < multipart.getCount(); i++) {
+                BodyPart candidate = multipart.getBodyPart(i);
+                try {
+                    String text = extractText(candidate);
+                    if (text.isBlank()) {
+                        continue;
+                    }
+                    if (candidate.isMimeType("text/plain")) {
+                        return text;
+                    }
+                    fallback = text;
+                } catch (IOException e) {
+                    log.warn("Cannot read MIME alternative {} ({}). Checking other versions.",
+                            i + 1, e.getClass().getSimpleName());
+                    if (failure == null) {
+                        failure = e;
+                    } else if (failure != e) {
+                        failure.addSuppressed(e);
+                    }
+                }
+            }
+
+            // Never acknowledge a failed decode as an empty message.
+            if (fallback.isBlank() && failure != null) {
+                throw failure;
+            }
+            return fallback;
+        }
+
+        // Other multipart emails
+        if (part.isMimeType("multipart/*")) {
+            Multipart multipart =
+                    (Multipart) part.getContent();
+            StringBuilder result = new StringBuilder();
+
+            for (int i = 0; i < multipart.getCount(); i++) {
+                String text = extractText(
+                        multipart.getBodyPart(i)
+                );
+                if (text != null && !text.isBlank()) {
+
+                    result.append(text).append("\n");
+                }
+            }
+            return result.toString().trim();
+        }
+
+        // Forwarded email
+        if (part.isMimeType("message/rfc822")) {
+            return extractText((Part) part.getContent());
+        }
+        return "";
     }
 }

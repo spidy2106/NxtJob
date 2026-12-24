@@ -64,6 +64,7 @@ public class JobMatchAiService {
                         job.getTitle() != null ? job.getTitle() : "Unknown",
                         job.getCompany() != null ? job.getCompany() : "Unknown",
                         job.getLocation() != null ? job.getLocation() : "Unknown",
+                        job.getScore() != 0 ? job.getScore() : "Unknown",
                         // Truncate description to save tokens/money (optional but recommended)
                         job.getDescription() != null ? job.getDescription().substring(0, Math.min(job.getDescription().length(), 1000)) : "",
                         pref.getPreferredRoles() != null ? pref.getPreferredRoles() : "",

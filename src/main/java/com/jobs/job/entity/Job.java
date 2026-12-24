@@ -22,5 +22,6 @@ public class Job {
     private String description;
 
     private String source;
+    private int score; // AI matching score
 }
 

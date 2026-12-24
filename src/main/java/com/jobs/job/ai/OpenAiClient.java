@@ -1,75 +1,183 @@
 package com.jobs.job.ai;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import okhttp3.*;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 @Slf4j
-@Component
-@RequiredArgsConstructor
+@Service
 public class OpenAiClient {
 
+    private static final String OPENAI_URL =
+            "https://api.openai.com/v1/chat/completions";
+
+    private static final MediaType JSON =
+            MediaType.get("application/json; charset=utf-8");
 
     @Value("${openai.api.key}")
     private String apiKey;
 
+    @Value("${openai.model:gpt-4.1-mini}")
+    private String model;
 
-    private final OkHttpClient client = new OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .build();
+    private final ObjectMapper objectMapper =
+            new ObjectMapper();
 
-    private final ObjectMapper objectMapper = new ObjectMapper();
-
-    public String call(String prompt) {
-        log.info("Calling OpenAI...");
-
-        try {
-            // 1. Build JSON Safely (No string concatenation!)
-            ObjectNode jsonBody = objectMapper.createObjectNode();
-            jsonBody.put("model", "gpt-4o-mini"); // correct model name
-            jsonBody.put("temperature", 0.7);
-
-            ArrayNode messages = jsonBody.putArray("messages");
-            messages.addObject().put("role", "system").put("content", "You are a helpful job matching assistant.");
-            messages.addObject().put("role", "user").put("content", prompt);
-
-            String requestBodyString = objectMapper.writeValueAsString(jsonBody);
-
-            // 2. Prepare Request
-            Request request = new Request.Builder()
-                    .url("https://api.openai.com/v1/chat/completions")
-                    .post(RequestBody.create(requestBodyString, MediaType.parse("application/json")))
-                    .addHeader("Authorization", "Bearer " + apiKey)
+    private final OkHttpClient client =
+            new OkHttpClient.Builder()
+                    .connectTimeout(30, TimeUnit.SECONDS)
+                    .readTimeout(60, TimeUnit.SECONDS)
+                    .writeTimeout(30, TimeUnit.SECONDS)
+                    .callTimeout(90, TimeUnit.SECONDS)
                     .build();
 
-            // 3. Execute & Handle Response
-            try (Response response = client.newCall(request).execute()) {
-                String responseBody = response.body() != null ? response.body().string() : "";
+    public String call(String prompt) {
 
-                if (!response.isSuccessful()) {
-                    // This logs the ACTUAL reason (e.g., "context_length_exceeded")
-                    log.error("OpenAI Failed: Code={} Body={}", response.code(), responseBody);
-                    return "Error: AI Match Failed";
-                }
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException(
+                    "OpenAI API key is missing"
+            );
+        }
 
-                // 4. Extract Content
-                JsonNode root = objectMapper.readTree(responseBody);
-                return root.path("choices").get(0).path("message").path("content").asText();
+        if (prompt == null || prompt.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Prompt cannot be empty"
+            );
+        }
+
+        log.info("Calling OpenAI using model={}", model);
+
+        Map<String, Object> requestPayload = Map.of(
+                "model", model,
+                "messages", List.of(
+                        Map.of(
+                                "role", "user",
+                                "content", prompt
+                        )
+                ),
+                "temperature", 0.1
+        );
+
+        String requestJson =
+                objectMapper.writeValueAsString(requestPayload);
+
+        RequestBody requestBody =
+                RequestBody.create(requestJson, JSON);
+
+        Request request = new Request.Builder()
+                .url(OPENAI_URL)
+                .header(
+                        "Authorization",
+                        "Bearer " + apiKey.trim()
+                )
+                .header("Content-Type", "application/json")
+                .post(requestBody)
+                .build();
+
+        try (Response response =
+                     client.newCall(request).execute()) {
+
+            if (!response.isSuccessful()) {
+
+                log.error(
+                        "OpenAI request failed. Status={}, requestId={}",
+                        response.code(),
+                        response.header("x-request-id")
+                );
+
+                handleError(response.code());
             }
 
-        } catch (Exception e) {
-            log.error("Exception calling OpenAI", e);
-            return "Error: System Failure";
+            ResponseBody responseBody = response.body();
+
+            if (responseBody == null) {
+                throw new IllegalStateException(
+                        "OpenAI returned an empty response"
+                );
+            }
+
+            String responseString = responseBody.string();
+
+            JsonNode root =
+                    objectMapper.readTree(responseString);
+
+            String content = root
+                    .path("choices")
+                    .path(0)
+                    .path("message")
+                    .path("content")
+                    .asText("")
+                    .trim();
+
+            if (content.isBlank()) {
+                throw new IllegalStateException(
+                        "OpenAI returned empty content"
+                );
+            }
+
+            log.info("OpenAI response received successfully");
+
+            JsonNode usage = root.path("usage");
+
+            log.debug(
+                    "Token usage: input={}, output={}, total={}",
+                    usage.path("prompt_tokens").asInt(),
+                    usage.path("completion_tokens").asInt(),
+                    usage.path("total_tokens").asInt()
+            );
+
+            return content;
+
+        } catch (IOException e) {
+
+            log.error("OpenAI connection failed", e);
+
+            throw new IllegalStateException(
+                    "Unable to connect to OpenAI", e
+            );
+        }
+    }
+
+    private void handleError(int statusCode) {
+
+        switch (statusCode) {
+
+            case 400 -> throw new IllegalStateException(
+                    "Invalid OpenAI request"
+            );
+
+            case 401 -> throw new IllegalStateException(
+                    "Invalid OpenAI API key. Check OPENAI_API_KEY"
+            );
+
+            case 403 -> throw new IllegalStateException(
+                    "OpenAI access denied"
+            );
+
+            case 404 -> throw new IllegalStateException(
+                    "OpenAI model or endpoint unavailable"
+            );
+
+            case 429 -> throw new IllegalStateException(
+                    "OpenAI rate limit or quota exceeded"
+            );
+
+            case 500, 502, 503, 504 ->
+                    throw new IllegalStateException(
+                            "OpenAI server temporarily unavailable"
+                    );
+
+            default -> throw new IllegalStateException(
+                    "OpenAI request failed: " + statusCode
+            );
         }
     }
 }
