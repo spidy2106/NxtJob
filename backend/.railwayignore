@@ -1,0 +1,7 @@
+.env*
+*.pem
+*.key
+client_secret*.json
+.git/
+.idea/
+target/

@@ -1,0 +1,18 @@
+{
+  "dependencies": {
+    "@vitejs/plugin-react": "^5.2.0",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^7.3.8"
+  },
+  "name": "nxtjob-web",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "prettier": "^3.10.3"
+  }
+}
